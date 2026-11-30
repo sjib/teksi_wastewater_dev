@@ -580,10 +580,27 @@ class ProfileLayerSetup:
             points.sort(key=lambda item: item[0])
 
             attrs = _feature_attributes(feat)
+            material_code = attrs.get("material")
+            material_text = (
+                resolve_value_list("reach_material", material_code)
+                if material_code is not None
+                else None
+            )
             bands.append(
                 {
                     "invert": points,
                     "clear_height_mm": _to_float(attrs.get("clear_height")),
+                    # Carried for the DXF export's label strip (and any future
+                    # consumer); the canvas only reads invert/clear_height_mm.
+                    "obj_id": attrs.get("obj_id"),
+                    "width_mm": _to_float(attrs.get("width")),
+                    # Fall back to the raw code, as the tooltip does, so an
+                    # unknown dictionary entry never turns into "n/a".
+                    "material": material_text if material_text is not None else material_code,
+                    "length_m": _to_float(attrs.get("length_effective")),
+                    "slope_permill": _to_float(attrs.get("_slope_per_mill")),
+                    "from_level": _to_float(attrs.get("rp_from_level")),
+                    "to_level": _to_float(attrs.get("rp_to_level")),
                 }
             )
 

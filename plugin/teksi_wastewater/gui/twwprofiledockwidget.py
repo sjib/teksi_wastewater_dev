@@ -88,6 +88,7 @@ class TwwProfileDockWidget(QDockWidget, DOCK_WIDGET_UI):
         self.clearCanvasButton.clicked.connect(self.onClearCanvasClicked)
         self.printButton.clicked.connect(self.onPrintButtonClicked)
         self.exportImageButton.clicked.connect(self.onExportImageButtonClicked)
+        self.exportDxfButton.clicked.connect(self.onExportDxfButtonClicked)
         self.performCalculationButton.clicked.connect(self.onPerformCalculationClicked)
         self.zoomFullButton.clicked.connect(self.onZoomFullClicked)
 
@@ -225,6 +226,19 @@ class TwwProfileDockWidget(QDockWidget, DOCK_WIDGET_UI):
             return
 
         self.plotWidget.exportProfileImage()
+
+    @pyqtSlot()
+    def onExportDxfButtonClicked(self):
+        if not self._hasProfile():
+            QMessageBox.information(
+                self,
+                self.tr("DXF export not available"),
+                self.tr("No profile is currently displayed."),
+            )
+            return
+
+        if self.plotWidget and hasattr(self.plotWidget, "exportProfileDxf"):
+            self.plotWidget.exportProfileDxf()
 
     @pyqtSlot()
     def onConfigureSelectAction(self):

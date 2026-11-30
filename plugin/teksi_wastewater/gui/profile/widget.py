@@ -31,6 +31,8 @@ from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox, QVBoxLayout, QWidget
 
 from ...utils.twwlayermanager import TwwLayerManager
 from .canvas import TwwElevationProfileCanvas
+from .dxf_export import export_profile_dxf
+from .dxf_export_dialog import ProfileDxfExportDialog
 from .hover_manager import ProfileHoverManager
 from .layer_setup import ProfileLayerSetup
 
@@ -85,6 +87,11 @@ class TwwElevationProfileWidget(QWidget):
         self._data_sources_setup = False
         self._profile_curve_geom = None
         self._manhole_dash_tolerance = 10.0
+        # Latest overlay data, mirroring what the canvas draws. Kept so the
+        # DXF export can reuse the exact same numbers (no second DB scan).
+        self._manhole_dashes = []
+        self._reach_bands = []
+        self._change_points = []
 
         # The exaggeration slider emits on every step of a drag and a dock
         # resize emits continuously, while each re-scale refreshes the canvas
@@ -241,6 +248,111 @@ class TwwElevationProfileWidget(QWidget):
                 self.tr("Could not write the image to:") + f"\n{path}",
             )
 
+    def exportProfileDxf(self):
+        """
+        Export the current profile as an editable AutoCAD DXF drawing.
+
+        Unlike print/image export this writes real CAD entities (LINE,
+        POLYLINE, TEXT) on named layers, laid out in paper millimetres at a
+        fixed horizontal scale and vertical exaggeration — no canvas grab.
+        """
+        data = self._dxfExportData()
+        if data is None or not data["bands"]:
+            QMessageBox.information(
+                self,
+                self.tr("Export DXF"),
+                self.tr("No profile with reach data is currently displayed."),
+            )
+            return
+
+        default_name = f"tww_profile_{date.today().isoformat()}.dxf"
+        path, _selected_filter = QFileDialog.getSaveFileName(
+            self,
+            self.tr("Export profile to DXF"),
+            default_name,
+            self.tr("DXF drawing (*.dxf)"),
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".dxf"):
+            path += ".dxf"
+
+        dialog = ProfileDxfExportDialog(data, self.verticalExaggeration, self)
+        if not dialog.exec():
+            return
+
+        try:
+            result = export_profile_dxf(
+                data,
+                path,
+                paper=dialog.paper(),
+                scale=dialog.scale(),
+                vertical_exaggeration=dialog.vertical_exaggeration(),
+            )
+        except Exception as error:
+            QMessageBox.warning(
+                self,
+                self.tr("Export DXF"),
+                self.tr("Could not write the DXF file:") + f"\n{error}",
+            )
+            return
+
+        vertical = result["vertical_scale"]
+        vertical_text = (
+            str(int(round(vertical)))
+            if abs(vertical - round(vertical)) < 0.05
+            else f"{vertical:.1f}"
+        )
+        details = self.tr("Scale: 1:{scale}   Vertical: 1:{vertical}").format(
+            scale=result["scale"], vertical=vertical_text
+        )
+        if result["clamped"]:
+            details += "\n" + self.tr(
+                "Vertical exaggeration reduced to {ve}x to fit the sheet."
+            ).format(ve=f"{result['vertical_exaggeration']:.1f}".rstrip("0").rstrip("."))
+        if not result["fits_horizontal"]:
+            details += "\n" + self.tr(
+                "Note: at this scale the profile is wider than the drawn sheet "
+                "frame. In CAD model space it remains fully visible and "
+                "editable; you can plot or crop it as needed."
+            )
+        QMessageBox.information(
+            self,
+            self.tr("Export DXF"),
+            self.tr("DXF written to:") + f"\n{path}\n\n" + details,
+        )
+
+    def _dxfExportData(self):
+        """
+        Build the plain-dict contract consumed by dxf_export.py.
+
+        Reuses the overlay data already computed for the canvas, so the DXF
+        and the screen show the same numbers (and no second DB scan runs).
+        """
+        if self._profile_curve_geom is None:
+            return None
+        manholes = []
+        for dash in self._manhole_dashes:
+            distance = dash.get("distance")
+            if distance is None:
+                continue
+            manholes.append(
+                {
+                    "distance": float(distance),
+                    "identifier": dash.get("identifier") or dash.get("obj_id"),
+                    "cover_level": dash.get("cover_level"),
+                    "bottom_level": dash.get("bottom_level"),
+                    "invert_level": dash.get("invert_level"),
+                    "width_mm": dash.get("dim1_mm"),
+                }
+            )
+        return {
+            "path_length": float(self._profile_curve_geom.length()),
+            "bands": list(self._reach_bands),
+            "manholes": manholes,
+            "change_points": list(self._change_points),
+        }
+
     def _grabProfilePixmap(self, dialog_title):
         """
         Guard + hover cleanup + canvas grab shared by print and image export.
@@ -324,6 +436,9 @@ class TwwElevationProfileWidget(QWidget):
         self.canvas.setManholeDashes([])
         self.canvas.setReachBands([])
         self.canvas.setChangePoints([])
+        self._manhole_dashes = []
+        self._reach_bands = []
+        self._change_points = []
         self._profile_curve_geom = None
 
         # Note: canvas.clear() crashes QGIS; use empty curve + refresh instead
@@ -387,25 +502,22 @@ class TwwElevationProfileWidget(QWidget):
         self.canvas.refresh()
 
         self._profile_curve_geom = geometry
-        self.canvas.setManholeDashes(
-            self._layer_setup.buildManholeDashes(
-                self._profile_curve_geom,
-                self._manhole_dash_tolerance,
-                self.canvas.manholeDefaultPxWidth(),
-            )
+        self._manhole_dashes = self._layer_setup.buildManholeDashes(
+            self._profile_curve_geom,
+            self._manhole_dash_tolerance,
+            self.canvas.manholeDefaultPxWidth(),
         )
-        self.canvas.setReachBands(
-            self._layer_setup.buildReachBands(
-                self._profile_curve_geom,
-                self._manhole_dash_tolerance,
-            )
+        self._reach_bands = self._layer_setup.buildReachBands(
+            self._profile_curve_geom,
+            self._manhole_dash_tolerance,
         )
-        self.canvas.setChangePoints(
-            self._layer_setup.buildChangePointMarkers(
-                self._profile_curve_geom,
-                self._manhole_dash_tolerance,
-            )
+        self._change_points = self._layer_setup.buildChangePointMarkers(
+            self._profile_curve_geom,
+            self._manhole_dash_tolerance,
         )
+        self.canvas.setManholeDashes(self._manhole_dashes)
+        self.canvas.setReachBands(self._reach_bands)
+        self.canvas.setChangePoints(self._change_points)
 
         # Apply the padded zoom once the async profile generation is done; the
         # 0ms fallback (no job signal on this QGIS) keeps the old behaviour.
