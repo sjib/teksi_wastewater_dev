@@ -26,11 +26,11 @@ from datetime import date
 
 from qgis.core import QgsFeatureRequest, QgsGeometry, QgsLineString
 from qgis.PyQt.QtCore import QRectF, QTimer, pyqtSignal
-from qgis.PyQt.QtGui import QFont, QPageLayout, QPageSize, QPainter
+from qgis.PyQt.QtGui import QColor, QFont, QPageLayout, QPageSize, QPainter
 from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox, QVBoxLayout, QWidget
 
 from ...utils.twwlayermanager import TwwLayerManager
-from .canvas import TwwElevationProfileCanvas
+from .canvas import TwwElevationProfileCanvas, chart_is_dark
 from .dxf_export import export_profile_dxf
 from .dxf_export_dialog import ProfileDxfExportDialog
 from .hover_manager import ProfileHoverManager
@@ -369,7 +369,21 @@ class TwwElevationProfileWidget(QWidget):
         # Drop hover artefacts (map highlight, QGIS's own hover cross hairs)
         # so they don't end up in the grabbed image.
         self._hover_manager.clearState()
-        pixmap = self.canvas.grab()
+        # Paper stays light. On a dark chart, setBackgroundColor(white) also
+        # flips QGIS's own axis text to black; the overlay follows that chart
+        # color. QColor() restores "follow the system theme".
+        paper = False
+        try:
+            if chart_is_dark(self.canvas) and hasattr(self.canvas, "setBackgroundColor"):
+                paper = True
+                self.canvas.setBackgroundColor(QColor("#ffffff"))
+            pixmap = self.canvas.grab()
+        finally:
+            if paper:
+                self.canvas.setBackgroundColor(QColor())
+                viewport = self.canvas.viewport() if hasattr(self.canvas, "viewport") else None
+                if viewport is not None:
+                    viewport.update()
         return None if pixmap.isNull() else pixmap
 
     def _paintProfilePage(self, printer, pixmap):
