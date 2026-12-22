@@ -128,7 +128,7 @@
           <item row="6" column="0">
            <widget class="QPushButton" name="exportDxfButton">
             <property name="text">
-             <string>Export DXF</string>
+             <string>Export DXF / PDF</string>
             </property>
            </widget>
           </item>

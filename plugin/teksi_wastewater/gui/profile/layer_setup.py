@@ -586,6 +586,11 @@ class ProfileLayerSetup:
                 if material_code is not None
                 else None
             )
+            material_abbr = (
+                resolve_value_list_abbr("reach_material", material_code)
+                if material_code is not None
+                else None
+            )
             bands.append(
                 {
                     "invert": points,
@@ -597,6 +602,9 @@ class ProfileLayerSetup:
                     # Fall back to the raw code, as the tooltip does, so an
                     # unknown dictionary entry never turns into "n/a".
                     "material": material_text if material_text is not None else material_code,
+                    # Official abbr_* (NB, HPE, …). The DXF cell uses this
+                    # instead of the localized long name.
+                    "material_abbr": material_abbr,
                     "length_m": _to_float(attrs.get("length_effective")),
                     "slope_permill": _to_float(attrs.get("_slope_per_mill")),
                     "from_level": _to_float(attrs.get("rp_from_level")),
@@ -1261,3 +1269,69 @@ def resolve_value_list(table, code):
     except (TypeError, ValueError):
         return None
     return _load_value_list(table).get(code_int)
+
+
+_value_list_abbr_cache = {}  # table name -> {code: abbreviation}
+_value_list_abbr_failed_at = None
+
+
+def _load_value_list_abbr(table):
+    """Load and cache a ``tww_vl.<table>`` code -> abbreviation mapping.
+
+    Uses ``abbr_<lang>``, then ``abbr_en``, then ``abbr_de``. A failure is
+    cached only for the retry window and does not block the term lookup above:
+    the DXF export then falls back to its English short-name table.
+    """
+    global _value_list_abbr_failed_at
+
+    if table in _value_list_abbr_cache:
+        return _value_list_abbr_cache[table]
+
+    if (
+        _value_list_abbr_failed_at is not None
+        and time.monotonic() - _value_list_abbr_failed_at < _VALUE_LIST_RETRY_SECONDS
+    ):
+        return {}
+
+    lang = _value_list_language()
+    try:
+        rows = DatabaseUtils.fetchall(
+            "SELECT code, "
+            f"COALESCE(NULLIF(abbr_{lang}, ''), NULLIF(abbr_en, ''), NULLIF(abbr_de, '')) "
+            f"FROM tww_vl.{table}"
+        )
+    except Exception:
+        _value_list_abbr_failed_at = time.monotonic()
+        return {}
+
+    _value_list_abbr_failed_at = None
+    mapping = {}
+    for code, abbr in rows or []:
+        if code is None or abbr is None:
+            continue
+        text = str(abbr).strip()
+        if not text:
+            continue
+        try:
+            mapping[int(code)] = text
+        except (TypeError, ValueError):
+            continue
+
+    _value_list_abbr_cache[table] = mapping
+    return mapping
+
+
+def resolve_value_list_abbr(table, code):
+    """
+    Resolve an integer value-list code to its localized abbreviation.
+
+    :return: the abbreviation, or None when the code is empty, the dictionary
+        has no abbreviation, or the database cannot be reached.
+    """
+    if code is None or code == "":
+        return None
+    try:
+        code_int = int(code)
+    except (TypeError, ValueError):
+        return None
+    return _load_value_list_abbr(table).get(code_int)

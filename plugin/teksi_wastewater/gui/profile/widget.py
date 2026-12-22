@@ -31,10 +31,11 @@ from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox, QVBoxLayout, QWidget
 
 from ...utils.twwlayermanager import TwwLayerManager
 from .canvas import TwwElevationProfileCanvas, chart_is_dark
-from .dxf_export import export_profile_dxf
+from .dxf_export import PAPER_SIZES, export_profile_dxf
 from .dxf_export_dialog import ProfileDxfExportDialog
 from .hover_manager import ProfileHoverManager
 from .layer_setup import ProfileLayerSetup
+from .pdf_export import export_profile_pdf
 
 
 class TwwElevationProfileWidget(QWidget):
@@ -250,39 +251,51 @@ class TwwElevationProfileWidget(QWidget):
 
     def exportProfileDxf(self):
         """
-        Export the current profile as an editable AutoCAD DXF drawing.
+        Export the current profile as an engineering DXF or vector PDF drawing.
 
-        Unlike print/image export this writes real CAD entities (LINE,
-        POLYLINE, TEXT) on named layers, laid out in paper millimetres at a
-        fixed horizontal scale and vertical exaggeration — no canvas grab.
+        Unlike print/image export this writes real vector entities (LINE,
+        POLYLINE, TEXT) laid out in paper millimetres at a fixed horizontal
+        scale and vertical exaggeration — no canvas grab.
         """
         data = self._dxfExportData()
         if data is None or not data["bands"]:
             QMessageBox.information(
                 self,
-                self.tr("Export DXF"),
+                self.tr("Export DXF / PDF"),
                 self.tr("No profile with reach data is currently displayed."),
             )
             return
 
         default_name = f"tww_profile_{date.today().isoformat()}.dxf"
-        path, _selected_filter = QFileDialog.getSaveFileName(
+        path, selected_filter = QFileDialog.getSaveFileName(
             self,
-            self.tr("Export profile to DXF"),
+            self.tr("Export profile to DXF / PDF"),
             default_name,
-            self.tr("DXF drawing (*.dxf)"),
+            self.tr("DXF drawing (*.dxf);;PDF document (*.pdf)"),
         )
         if not path:
             return
-        if not path.lower().endswith(".dxf"):
+        # Derive extension from the chosen filter when the user did not type one.
+        if "." not in path.split("/")[-1].split("\\")[-1]:
+            path += ".pdf" if "*.pdf" in selected_filter else ".dxf"
+
+        is_pdf = path.lower().endswith(".pdf")
+        fmt_label = "PDF" if is_pdf else "DXF"
+        if not is_pdf and not path.lower().endswith(".dxf"):
             path += ".dxf"
 
-        dialog = ProfileDxfExportDialog(data, self.verticalExaggeration, self)
+        dialog = ProfileDxfExportDialog(
+            data,
+            self.verticalExaggeration,
+            self,
+            export_format=fmt_label,
+        )
         if not dialog.exec():
             return
 
+        exporter = export_profile_pdf if is_pdf else export_profile_dxf
         try:
-            result = export_profile_dxf(
+            result = exporter(
                 data,
                 path,
                 paper=dialog.paper(),
@@ -292,8 +305,8 @@ class TwwElevationProfileWidget(QWidget):
         except Exception as error:
             QMessageBox.warning(
                 self,
-                self.tr("Export DXF"),
-                self.tr("Could not write the DXF file:") + f"\n{error}",
+                self.tr("Export {fmt}").format(fmt=fmt_label),
+                self.tr("Could not write the {fmt} file:").format(fmt=fmt_label) + f"\n{error}",
             )
             return
 
@@ -310,16 +323,23 @@ class TwwElevationProfileWidget(QWidget):
             details += "\n" + self.tr(
                 "Vertical exaggeration reduced to {ve}x to fit the sheet."
             ).format(ve=f"{result['vertical_exaggeration']:.1f}".rstrip("0").rstrip("."))
-        if not result["fits_horizontal"]:
-            details += "\n" + self.tr(
-                "Note: at this scale the profile is wider than the drawn sheet "
-                "frame. In CAD model space it remains fully visible and "
-                "editable; you can plot or crop it as needed."
-            )
+        page_w, page_h = PAPER_SIZES.get(result["paper"], (0.0, 0.0))
+        drawing_w, drawing_h = result["drawing_size"]
+        if drawing_w > page_w + 1e-6 or drawing_h > page_h + 1e-6:
+            if is_pdf:
+                details += "\n" + self.tr(
+                    "The drawing is larger than {paper} landscape and is written as "
+                    "a single long-strip page of {w:.0f} x {h:.0f} mm."
+                ).format(paper=result["paper"], w=drawing_w, h=drawing_h)
+            else:
+                details += "\n" + self.tr(
+                    "The drawing is larger than {paper} landscape and is written as "
+                    "a long strip of {w:.0f} x {h:.0f} mm (1 unit = 1 mm)."
+                ).format(paper=result["paper"], w=drawing_w, h=drawing_h)
         QMessageBox.information(
             self,
-            self.tr("Export DXF"),
-            self.tr("DXF written to:") + f"\n{path}\n\n" + details,
+            self.tr("Export {fmt}").format(fmt=fmt_label),
+            self.tr("{fmt} written to:").format(fmt=fmt_label) + f"\n{path}\n\n" + details,
         )
 
     def _dxfExportData(self):
@@ -336,10 +356,13 @@ class TwwElevationProfileWidget(QWidget):
             distance = dash.get("distance")
             if distance is None:
                 continue
+            # A missing identifier stays empty. The canvas omits that caption;
+            # the DXF cell shows "n/a". obj_id is a UUID and does not fit the row.
+            identifier = dash.get("identifier")
             manholes.append(
                 {
                     "distance": float(distance),
-                    "identifier": dash.get("identifier") or dash.get("obj_id"),
+                    "identifier": str(identifier) if identifier else None,
                     "cover_level": dash.get("cover_level"),
                     "bottom_level": dash.get("bottom_level"),
                     "invert_level": dash.get("invert_level"),

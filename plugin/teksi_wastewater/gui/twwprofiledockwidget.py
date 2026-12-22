@@ -232,7 +232,7 @@ class TwwProfileDockWidget(QDockWidget, DOCK_WIDGET_UI):
         if not self._hasProfile():
             QMessageBox.information(
                 self,
-                self.tr("DXF export not available"),
+                self.tr("Export function not available"),
                 self.tr("No profile is currently displayed."),
             )
             return

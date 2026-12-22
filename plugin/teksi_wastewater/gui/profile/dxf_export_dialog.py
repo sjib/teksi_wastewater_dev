@@ -36,10 +36,11 @@ from qgis.PyQt.QtWidgets import (
 from .dxf_export import (
     DEFAULT_PAPER,
     DEFAULT_VERTICAL_EXAGGERATION,
+    MAX_AUTO_SCALE,
     PAPER_SIZES,
     STANDARD_SCALES,
+    fit_scale,
     plan_profile_drawing,
-    suggest_scale,
 )
 
 #: Same steps as TwwProfileDockWidget.veLUT, without the dict coupling.
@@ -55,10 +56,18 @@ _WARNING_COLOR = "#cc6600"
 class ProfileDxfExportDialog(QDialog):
     """Choose paper, horizontal scale and vertical exaggeration."""
 
-    def __init__(self, data, current_ve=DEFAULT_VERTICAL_EXAGGERATION, parent=None):
+    def __init__(
+        self,
+        data,
+        current_ve=DEFAULT_VERTICAL_EXAGGERATION,
+        parent=None,
+        export_format="DXF",
+    ):
         super().__init__(parent)
         self._data = data
-        self.setWindowTitle(self.tr("Export profile to DXF"))
+        self.setWindowTitle(
+            self.tr("Export profile to {fmt}").format(fmt=export_format)
+        )
         self.setMinimumWidth(440)
 
         self._paper = QComboBox()
@@ -175,16 +184,17 @@ class ProfileDxfExportDialog(QDialog):
         manual_scale = self.scale()  # None when "Automatic" is selected
         plan = plan_profile_drawing(self._data, paper, manual_scale, self.vertical_exaggeration())
         scale = plan["scale"]
-        v_scale = scale / plan["vertical_exaggeration"]
+        applied_ve = plan["applied_vertical_exaggeration"]
+        v_scale = scale / applied_ve
 
         # Clearly state whether the scale is the automatic suggestion or one
         # the user picked, so a non-fitting manual choice never reads as a
         # contradiction ("suggested 1:200 but does not fit").
         if manual_scale is None:
             line = self.tr(
-                "Automatic horizontal scale: 1:{scale} (smallest that fits "
-                "the sheet). Vertical scale: 1:{vertical} ({ve:g}x "
-                "exaggeration)."
+                "Automatic horizontal scale: 1:{scale} (fills the sheet, at most "
+                "1:{max_auto} so manholes and values stay readable). Vertical "
+                "scale: 1:{vertical} ({ve:g}x exaggeration)."
             )
         else:
             line = self.tr(
@@ -194,47 +204,57 @@ class ProfileDxfExportDialog(QDialog):
         parts = [
             line.format(
                 scale=scale,
+                max_auto=MAX_AUTO_SCALE,
                 vertical=_format_denominator(v_scale),
-                ve=plan["vertical_exaggeration"],
+                ve=round(applied_ve, 1),
             )
         ]
 
         plot_left, _plot_bottom, plot_right, _plot_top = plan["plot_rect"]
         plot_w = plot_right - plot_left
+        drawing_w, drawing_h = plan["drawing_size"]
 
         if not plan["fits_horizontal"]:
-            needed = plan["path_length"] * 1000.0 / scale if scale else 0.0
-            fitting = suggest_scale(plan["path_length"], paper)
-            fits_with_fitting = plan["path_length"] * 1000.0 / fitting <= plot_w + 1e-9
-            if fits_with_fitting:
+            if manual_scale is None:
+                # Expected for a long path: not a problem, just tell the size.
+                parts.append(
+                    self.tr(
+                        "The profile is longer than one {paper} sheet at this scale "
+                        "and is exported as a long strip of about {w:.0f} x {h:.0f} mm."
+                    ).format(paper=paper, w=drawing_w, h=drawing_h)
+                )
+            else:
+                needed = plan["path_length"] * 1000.0 / scale if scale else 0.0
                 warning = self.tr(
                     "At 1:{scale} this profile needs {needed:.0f} mm, but only "
-                    "{avail:.0f} mm is available on {paper} landscape. Choose "
-                    "'Automatic' or a horizontal scale of 1:{fitting} or larger. "
-                    "The drawing is still exported; in CAD you can view, plot "
-                    "or crop it beyond the frame."
+                    "{avail:.0f} mm is available on {paper} landscape (1:{fitting} "
+                    "would fit one sheet). It is exported as a long strip of "
+                    "about {w:.0f} x {h:.0f} mm."
                 ).format(
                     scale=scale,
                     needed=needed,
                     avail=plot_w,
                     paper=paper,
-                    fitting=fitting,
+                    fitting=fit_scale(plan["path_length"], paper),
+                    w=drawing_w,
+                    h=drawing_h,
                 )
-            else:
-                warning = self.tr(
-                    "This profile is too long for a single {paper} sheet even "
-                    "at 1:{fitting} (needs {needed:.0f} mm, {avail:.0f} mm "
-                    "available). It is still exported; use a larger scale, a "
-                    "larger paper format, or crop/plot it in CAD."
-                ).format(paper=paper, fitting=fitting, needed=needed, avail=plot_w)
-            parts.append(f'<span style="color:{_WARNING_COLOR};">{warning}</span>')
-        elif not plan["fits_vertical"]:
-            parts.append(
-                self.tr(
-                    "The profile is taller than the sheet at this exaggeration; "
-                    "the export will use {fit:.1f}x instead."
-                ).format(fit=plan["fit_ve"])
-            )
+                parts.append(f'<span style="color:{_WARNING_COLOR};">{warning}</span>')
+        if not plan["fits_vertical"]:
+            if applied_ve < plan["vertical_exaggeration"] - 1e-9:
+                parts.append(
+                    self.tr(
+                        "The profile is taller than the sheet at {ve:g}x; the export "
+                        "uses {applied:.1f}x."
+                    ).format(ve=plan["vertical_exaggeration"], applied=applied_ve)
+                )
+            if applied_ve > plan["fit_ve"] + 1e-9:
+                parts.append(
+                    self.tr(
+                        "Even at true vertical scale the profile is taller than the "
+                        "sheet; the frame is extended upwards."
+                    )
+                )
 
         self._info.setText("<br>".join(parts))
         # CAD model space is infinite: never block the export, just warn.
