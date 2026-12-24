@@ -106,7 +106,10 @@ _CHAINAGE_TEXT_PAD = 0.6
 #: Minimum inner width of the drawing frame. The frame hugs the actual
 #: drawing, but never shrinks so far that the title and the bottom notes
 #: collide on a very short profile.
-_MIN_FRAME_INNER_WIDTH = 160.0
+_MIN_FRAME_INNER_WIDTH = 185.0
+#: Horizontal inset keeping title, date, scale and bottom notes clear of the
+#: left and right vertical frame borders.
+_FRAME_TEXT_PAD = 2.5
 #: Adjacent manhole columns closer than this (mm) get staggered labels tied
 #: back with leader lines, so rotated values never overlap. Rotated text is
 #: at most _ROTATED_TEXT_H thick, which leaves >= 1 mm of daylight.
@@ -202,6 +205,33 @@ def fit_scale(path_length, paper=DEFAULT_PAPER):
     return _nice_scale(needed)
 
 
+def resolve_export_path(path, selected_filter=""):
+    """Resolve output file path and format ``(resolved_path, is_pdf)``.
+
+    Honours an explicit ``*.pdf`` filter selection even if *path* still
+    carries a ``.dxf`` suffix or contains dots in the stem (e.g.
+    ``profile_v1.2``), while still allowing users to type ``.pdf`` directly
+    when the default ``*.dxf`` filter is active.
+    """
+    raw = str(path).strip()
+    lower = raw.lower()
+    filter_wants_pdf = "*.pdf" in str(selected_filter).lower()
+
+    if filter_wants_pdf:
+        if lower.endswith(".dxf"):
+            raw = raw[:-4] + ".pdf"
+        elif not lower.endswith(".pdf"):
+            raw = raw + ".pdf"
+        return raw, True
+
+    if lower.endswith(".pdf"):
+        return raw, True
+
+    if not lower.endswith(".dxf"):
+        raw = raw + ".dxf"
+    return raw, False
+
+
 def plan_profile_drawing(
     data, paper=DEFAULT_PAPER, scale=None, vertical_exaggeration=DEFAULT_VERTICAL_EXAGGERATION
 ):
@@ -237,11 +267,17 @@ def plan_profile_drawing(
     if exaggeration <= 0:
         exaggeration = 1.0
 
+    def x_of(distance):
+        return plot_left + float(distance) * 1000.0 / scale
+
+    content_right = _content_right(data, path_length, plot_left, x_of)
+    content_span = max(content_right - plot_left, path_length * 1000.0 / scale)
+
     # VE = horizontal scale / vertical scale, so:
     #   max VE that still fits = plot_h * scale / (span in mm on the ground)
     fit_ve = plot_h * scale / (level_span * 1000.0)
     fits_vertical = exaggeration <= fit_ve + 1e-9
-    fits_horizontal = path_length * 1000.0 / scale <= plot_w + 1e-9
+    fits_horizontal = content_span <= plot_w + 1e-9
     # Too tall: reduce the exaggeration to what fits, but never compress the
     # vertical below true scale (VE 1). A steep alpine path at 1:1000 is then
     # taller than the sheet and the frame grows, like it does horizontally.
@@ -249,8 +285,10 @@ def plan_profile_drawing(
         applied_ve = exaggeration
     else:
         applied_ve = max(fit_ve, min(exaggeration, 1.0))
-    drawing_w = plot_left + path_length * 1000.0 / scale + _MARGIN * 2
-    drawing_h = plot_bottom + level_span * 1000.0 * applied_ve / scale + _PROFILE_TOP_GAP
+
+    frame_right = max(content_right + _MARGIN, _MARGIN + _MIN_FRAME_INNER_WIDTH)
+    content_top = plot_bottom + level_span * 1000.0 * applied_ve / scale
+    frame_top = max(plot_bottom + _HEADER_BAND, content_top + _HEADER_BAND)
 
     return {
         "paper": paper,
@@ -258,7 +296,7 @@ def plan_profile_drawing(
         "scale": scale,
         "vertical_exaggeration": exaggeration,
         "applied_vertical_exaggeration": applied_ve,
-        "drawing_size": (max(drawing_w, page_w), max(drawing_h, page_h)),
+        "drawing_size": (frame_right + _MARGIN, frame_top + _MARGIN),
         "fit_ve": fit_ve,
         "fits_vertical": fits_vertical,
         "fits_horizontal": fits_horizontal,
@@ -396,7 +434,8 @@ class DxfWriter:
 
     def __init__(self):
         self._entities = []
-        self._layers = dict(LAYERS)
+        # Layer "0" is mandatory in the DXF LAYER table for clean AutoCAD AUDIT.
+        self._layers = {"0": 7, **LAYERS}
 
     # -- entities ------------------------------------------------------
     def line(self, layer, x1, y1, x2, y2):
@@ -656,20 +695,13 @@ def _default_title():
     return "TEKSI wastewater - length profile"
 
 
-def _drawing_right(data, plan, x_of):
-    """Paper x of the actual right end of the drawn content.
-
-    Uses the path length when available and falls back to the farthest band
-    end / manhole, so the data band and the frame can stop where the drawing
-    really stops instead of at the sheet edge.
-    """
-    plot_left = plan["plot_rect"][0]
-    path_length = plan["path_length"]
+def _content_right(data, path_length, plot_left, x_of):
+    """Paper x of the actual right end of the drawn content."""
     right = x_of(path_length) if path_length > 0 else plot_left
     for band in data.get("bands") or []:
         points = _valid_points(band.get("invert"))
         if points:
-            right = max(right, x_of(points[-1][0]))
+            right = max(right, max(x_of(d) for d, _ in points))
     for manhole in data.get("manholes") or []:
         distance = _to_float(manhole.get("distance"))
         if distance is not None:
@@ -677,8 +709,22 @@ def _drawing_right(data, plan, x_of):
     return max(right, plot_left)
 
 
-def _draw_frame_and_title(writer, frame_right, frame_top, scale, v_scale, ve, title, info_right=None):
+def _drawing_right(data, plan, x_of):
+    """Paper x of the actual right end of the drawn content.
+
+    Uses the path length when available and falls back to the farthest band
+    end / manhole, so the data band and the frame can stop where the drawing
+    really stops instead of at the sheet edge.
+    """
+    return _content_right(data, plan["path_length"], plan["plot_rect"][0], x_of)
+
+
+def _draw_frame_and_title(
+    writer, frame_right, frame_top, scale, v_scale, ve, title, info_right=None
+):
     info_right = frame_right if info_right is None else info_right
+    text_left = _MARGIN + _FRAME_TEXT_PAD
+    text_right = info_right - _FRAME_TEXT_PAD
     writer.polyline(
         "TWW_GRID",
         [
@@ -689,10 +735,10 @@ def _draw_frame_and_title(writer, frame_right, frame_top, scale, v_scale, ve, ti
         ],
         closed=True,
     )
-    writer.text("TWW_LABEL", _MARGIN, frame_top - 5.0, title, height=3.2)
+    writer.text("TWW_LABEL", text_left, frame_top - 5.0, title, height=3.2)
     writer.text(
         "TWW_LABEL",
-        info_right,
+        text_right,
         frame_top - 5.0,
         date.today().isoformat(),
         height=2.2,
@@ -700,7 +746,7 @@ def _draw_frame_and_title(writer, frame_right, frame_top, scale, v_scale, ve, ti
     )
     writer.text(
         "TWW_LABEL",
-        info_right,
+        text_right,
         frame_top - 11.0,
         f"M 1:{scale}   H 1:{_format_vertical_denominator(v_scale)} "
         f"({_format_exaggeration(ve)}x)",
@@ -735,11 +781,14 @@ def _draw_axes(writer, plan, path_length, base_level, content_right, x_of, y_of)
         repeat_xs.append(x_repeat)
         x_repeat += _AXIS_REPEAT_MM
     count = 0
+    drawn_levels = 0
     level = start
     while level <= plan["top_level"] + 1e-9 and count < 200:
         y = y_of(level)
         if plot_bottom - 1e-6 <= y <= plot_top + 1e-6:
-            writer.line("TWW_GRID", plot_left, y, right, y)
+            # plot_bottom already has the horizontal axis line above.
+            if abs(y - plot_bottom) > 1e-6:
+                writer.line("TWW_GRID", plot_left, y, right, y)
             writer.text(
                 "TWW_LABEL",
                 plot_left - 2.0,
@@ -752,8 +801,30 @@ def _draw_axes(writer, plan, path_length, base_level, content_right, x_of, y_of)
                 writer.text(
                     "TWW_GRID", xr, y + 1.2, _format_number(level, 2), height=1.4, align="left"
                 )
+            drawn_levels += 1
         level += step
         count += 1
+
+    # Always provide at least the datum elevation when a flat profile at small
+    # scale / low exaggeration straddles no integer multiple of *step*.
+    if drawn_levels == 0:
+        writer.text(
+            "TWW_LABEL",
+            plot_left - 2.0,
+            plot_bottom,
+            _format_number(base_level, 2),
+            height=1.8,
+            align="right",
+        )
+        for xr in repeat_xs:
+            writer.text(
+                "TWW_GRID",
+                xr,
+                plot_bottom + 1.2,
+                _format_number(base_level, 2),
+                height=1.4,
+                align="left",
+            )
 
     # Chainage: only a short 2 mm tick on the axis line (no full-height grid
     # lines), with the chainage label centred under each tick.
@@ -763,6 +834,7 @@ def _draw_axes(writer, plan, path_length, base_level, content_right, x_of, y_of)
         if mm_per_metre > 0:
             # 9 mm keeps 1.8 mm chainage labels apart even on short paths.
             step = max(step, _nice_step(9.0 / mm_per_metre, 1))
+        chainage_digits = 1 if step < 1.0 - 1e-9 else 0
         d = 0.0
         tick = 0
         while d <= path_length + 1e-9 and tick < 500:
@@ -773,7 +845,7 @@ def _draw_axes(writer, plan, path_length, base_level, content_right, x_of, y_of)
                     "TWW_LABEL",
                     x,
                     plot_bottom - _CHAINAGE_TEXT_DY,
-                    _format_number(d, 0),
+                    _format_number(d, chainage_digits),
                     height=_CHAINAGE_TEXT_H,
                     align="center",
                 )
@@ -798,9 +870,7 @@ def _draw_profile(writer, data, x_of, y_of):
         body = invert_paper + list(reversed(soffit))
         writer.polyline("TWW_PIPE", body, closed=True)
 
-    for manhole in sorted(
-        data.get("manholes") or [], key=lambda item: item.get("distance") or 0.0
-    ):
+    for _distance, manhole in _unique_manholes(data):
         _draw_manhole(writer, manhole, x_of, y_of)
 
     for change_point in data.get("change_points") or []:
@@ -832,9 +902,13 @@ def _draw_manhole(writer, manhole, x_of, y_of):
     writer.line("TWW_MANHOLE", x + half, y_of(low), x + half, y_of(high))
     if bottom is not None:
         writer.line("TWW_MANHOLE", x - half - 0.4, y_of(bottom), x + half + 0.4, y_of(bottom))
-    if cover is not None:
+    if cover is not None and (bottom is None or abs(cover - bottom) > 1e-4):
         writer.line("TWW_MANHOLE", x - half - 0.7, y_of(cover), x + half + 0.7, y_of(cover))
-    if invert is not None:
+    if (
+        invert is not None
+        and (bottom is None or abs(invert - bottom) > 1e-4)
+        and (cover is None or abs(invert - cover) > 1e-4)
+    ):
         writer.line("TWW_MANHOLE", x - half - 0.2, y_of(invert), x + half + 0.2, y_of(invert))
 
 
@@ -884,7 +958,7 @@ def _draw_label_strip(writer, data, plan, content_right, x_of):
     _draw_header_column(writer, header_left, plot_left)
     _draw_reach_cells(writer, data, x_of)
     _draw_manhole_cells(writer, data, x_of, plot_left, table_right)
-    _draw_manhole_dividers(writer, data, x_of, plot_bottom)
+    _draw_manhole_dividers(writer, data, x_of, plot_bottom, plot_left, table_right)
 
 
 def _draw_header_column(writer, header_left, plot_left):
@@ -906,30 +980,44 @@ def _draw_reach_cells(writer, data, x_of):
         invert = _valid_points(band.get("invert"))
         if len(invert) < 2:
             continue
-        bands.append((invert[0][0], invert[-1][0], band))
-    bands.sort(key=lambda item: item[0])
+        dists = [d for d, _ in invert]
+        bands.append((min(dists), max(dists), band))
+    bands.sort(key=lambda item: (item[0], -item[1]))
 
+    drawn_intervals = []
     for start, end, band in bands:
         x1, x2 = x_of(start), x_of(end)
         if x2 <= x1:
             continue
+        # Twin parallel pipes or tree-mode branches occupying the same station
+        # interval would overprint their numbers into an unreadable smear.
+        cell_w = x2 - x1
+        if any(
+            min(x2, px2) - max(x1, px1) > 0.5 * min(cell_w, px2 - px1)
+            for px1, px2 in drawn_intervals
+        ):
+            continue
+
         length = _to_float(band.get("length_m"))
         if length is None:
             length = end - start
+        dn_mm = _to_float(band.get("width_mm"))
+        if dn_mm is None:
+            dn_mm = _to_float(band.get("clear_height_mm"))
         # Pure values only: the unit lives in the header row label, so cells
         # carry no "L=" / "S=" / "DN " prefix and no permille character.
         values = [
             _format_number(length, 1),
             _format_number(_to_float(band.get("slope_permill")), 1),
-            _format_number(_to_float(band.get("width_mm")), 0),
+            _format_number(dn_mm, 0),
             _short_material(band.get("material"), band.get("material_abbr")),
         ]
-        cell_w = x2 - x1
         height, rotation = _reach_text_layout(values, cell_w)
         # A reach shorter than its label (about 10 m at 1:10000) is left
         # blank. Drawing the number anyway covers the neighbouring cell.
         if height is None:
             continue
+        drawn_intervals.append((x1, x2))
         cx = (x1 + x2) / 2.0
         for i, value in enumerate(values):
             writer.text(
@@ -944,31 +1032,23 @@ def _draw_reach_cells(writer, data, x_of):
 
 
 def _draw_manhole_cells(writer, data, x_of, plot_left, plot_right):
-    manholes = []
-    seen = set()
-    for manhole in data.get("manholes") or []:
-        distance = _to_float(manhole.get("distance"))
-        if distance is None:
-            continue
-        key = round(distance, 3)
-        if key in seen:
-            continue
-        seen.add(key)
-        manholes.append((distance, manhole))
-    manholes.sort(key=lambda item: item[0])
+    manholes = _unique_manholes(data)
     if not manholes:
         return
 
     true_xs = [x_of(distance) for distance, _ in manholes]
+    # Keep rotated columns clear of the left/right vertical table borders even
+    # on a single isolated end station, while staying safe when table width < 2 mm.
+    inset = min(1.0, max((plot_right - plot_left) * 0.25, 0.0))
     # Fan a tight cluster out as a group to one rotated-label width per
     # station. Clamping each label on its own piles every manhole at the
     # profile start or end onto one x.
     placed_xs, _moved = _stagger_positions(
-        true_xs, _MIN_MANHOLE_GAP, plot_left + 1.0, plot_right - 1.0
+        true_xs, _MIN_MANHOLE_GAP, plot_left + inset, plot_right - inset
     )
-    # A little of the header's empty right side, and the margin past the last
-    # station, can hold a horizontal label. The station line itself stays put.
-    slots = _manhole_slots(placed_xs, plot_left - 4.0, plot_right + _MARGIN)
+    # Manhole cells live strictly inside [plot_left, plot_right] so horizontal
+    # labels never straddle the header divider or the right table border.
+    slots = _manhole_slots(placed_xs, plot_left, plot_right)
 
     for index, (_, manhole) in enumerate(manholes):
         true_x = true_xs[index]
@@ -984,16 +1064,35 @@ def _draw_manhole_cells(writer, data, x_of, plot_left, plot_right):
         anchor, height, align, rotation = _manhole_label_layout(values, slots[index], end=end)
         if anchor is None:
             # Too narrow for a horizontal label: write the column rotated on
-            # its (fanned-out) x. The stagger guarantees _MIN_MANHOLE_GAP to
-            # the neighbours, so a label is never dropped or overlapped.
+            # its (fanned-out) x, capped by actual neighbour and border gaps
+            # when a huge cluster had to be compressed into a short span.
             values[0] = _clip_for_row(values[0], _MANHOLE_ROW_H)
             anchor, align, rotation = tx, "center", 90.0
+            neighbor_gap = min(
+                (placed_xs[index] - placed_xs[index - 1]) if index > 0 else float("inf"),
+                (placed_xs[index + 1] - placed_xs[index])
+                if index + 1 < len(placed_xs)
+                else float("inf"),
+            )
+            border_gap = 2.0 * min(max(tx - plot_left, 0.0), max(plot_right - tx, 0.0))
+            max_thick = min(
+                _ROTATED_TEXT_H,
+                max(neighbor_gap - 0.3, 0.4),
+                max(border_gap - 0.2, 0.4),
+            )
             height = min(
-                [_ROTATED_TEXT_H] + [_fit_row_text_height(v, _MANHOLE_ROW_H) for v in values]
+                [max_thick] + [_fit_row_text_height(v, _MANHOLE_ROW_H) for v in values]
             )
         # Leader through the strip between the bands: from the station's
-        # true x on the reach band down to its label column.
-        writer.line("TWW_TABLE", true_x, _BAND_SEP, tx, _LEADER_BOTTOM)
+        # true x on the reach band down to its label column. Skip when a
+        # horizontal end label sits right on a vertical table border that
+        # already spans the full table height.
+        on_table_border = (
+            abs(true_x - plot_left) <= 1e-6 or abs(true_x - plot_right) <= 1e-6
+        )
+        if rotation != 0.0 or not on_table_border:
+            leader_x = tx if rotation != 0.0 else true_x
+            writer.line("TWW_TABLE", true_x, _BAND_SEP, leader_x, _LEADER_BOTTOM)
         for i, value in enumerate(values):
             writer.text(
                 "TWW_LABEL",
@@ -1006,25 +1105,42 @@ def _draw_manhole_cells(writer, data, x_of, plot_left, plot_right):
             )
 
 
-def _draw_manhole_dividers(writer, data, x_of, plot_bottom):
-    """Vertical thin line at every manhole, tying the profile to its column."""
-    seen = set()
-    xs = []
-    for manhole in data.get("manholes") or []:
-        distance = _to_float(manhole.get("distance"))
-        if distance is None:
-            continue
-        key = round(distance, 3)
-        if key in seen:
-            continue
-        seen.add(key)
-        xs.append(x_of(distance))
+def _draw_manhole_dividers(writer, data, x_of, plot_bottom, plot_left=None, table_right=None):
+    """Vertical thin lines at manholes (and non-manhole reach joints)."""
+    xs = [x_of(distance) for distance, _ in _unique_manholes(data)]
     clear_top, clear_bottom = _chainage_clearance(plot_bottom)
-    for x in sorted(xs):
+    for x in xs:
         # Tie the profile to the reach band, but stop at the manhole rows.
-        # A line through those rows cuts the values in half.
+        # On the left/right table borders _draw_label_strip already drew
+        # table_bottom.._TABLE_TOP, so stop at _TABLE_TOP to avoid overlap.
         writer.line("TWW_TABLE", x, plot_bottom, x, clear_top)
-        writer.line("TWW_TABLE", x, clear_bottom, x, _BAND_SEP)
+        on_border = (
+            (plot_left is not None and abs(x - plot_left) <= 1e-6)
+            or (table_right is not None and abs(x - table_right) <= 1e-6)
+        )
+        low_y = _TABLE_TOP if on_border else _BAND_SEP
+        writer.line("TWW_TABLE", x, clear_bottom, x, low_y)
+
+    # Reaches joining at a change point (or blind node without a manhole) still
+    # need a cell border inside the reach band.
+    reach_joint_xs = []
+    for band in data.get("bands") or []:
+        invert = _valid_points(band.get("invert"))
+        if len(invert) < 2:
+            continue
+        dists = [d for d, _ in invert]
+        for bx in (x_of(min(dists)), x_of(max(dists))):
+            if plot_left is not None and bx <= plot_left + 0.2:
+                continue
+            if table_right is not None and bx >= table_right - 0.2:
+                continue
+            if any(abs(bx - mx) <= 0.2 for mx in xs):
+                continue
+            if any(abs(bx - rx) <= 0.1 for rx in reach_joint_xs):
+                continue
+            reach_joint_xs.append(bx)
+    for bx in sorted(reach_joint_xs):
+        writer.line("TWW_TABLE", bx, _BAND_SEP, bx, _TABLE_TOP)
 
 
 def _draw_notes(writer, frame_right, scale, v_scale, ve, cad_unit_note=True):
@@ -1034,14 +1150,14 @@ def _draw_notes(writer, frame_right, scale, v_scale, ve, cad_unit_note=True):
         note_text = "1 unit = 1 mm on paper.  " + note_text
     writer.text(
         "TWW_LABEL",
-        _MARGIN,
+        _MARGIN + _FRAME_TEXT_PAD,
         note_y,
         note_text,
         height=1.6,
     )
     writer.text(
         "TWW_LABEL",
-        frame_right,
+        frame_right - _FRAME_TEXT_PAD,
         note_y,
         f"M 1:{scale}   H 1:{_format_vertical_denominator(v_scale)} "
         f"(VE {_format_exaggeration(ve)}x)",
@@ -1082,6 +1198,34 @@ def _level_range(data):
     if not levels:
         return None, None
     return min(levels), max(levels)
+
+
+def _unique_manholes(data):
+    """Return ``[(distance, manhole_dict), ...]`` sorted and deduplicated to 1 mm.
+
+    When two structure records coincide at the same chainage, fill missing
+    attributes from the duplicate so neither an identifier nor a level is lost
+    to arbitrary iteration order.
+    """
+    by_key = {}
+    for manhole in data.get("manholes") or []:
+        distance = _to_float(manhole.get("distance"))
+        if distance is None:
+            continue
+        key = round(distance, 3)
+        if key not in by_key:
+            by_key[key] = (distance, dict(manhole))
+        else:
+            _, existing = by_key[key]
+            if not existing.get("identifier") and manhole.get("identifier"):
+                existing["identifier"] = manhole.get("identifier")
+            for field in ("cover_level", "bottom_level", "invert_level", "width_mm"):
+                if (
+                    _to_float(existing.get(field)) is None
+                    and _to_float(manhole.get(field)) is not None
+                ):
+                    existing[field] = manhole.get(field)
+    return sorted(by_key.values(), key=lambda item: item[0])
 
 
 def _valid_points(points):
@@ -1293,36 +1437,43 @@ def _stagger_positions(xs, min_gap=_MIN_MANHOLE_GAP, left=None, right=None):
 
     ``xs`` must be sorted. Returns ``(placed, moved)``. ``moved[i]`` is True
     when ``placed[i]`` was shifted away from ``xs[i]`` so the caller can draw
-    a leader line tying the label back to its true column. Isolated x's are
-    left untouched.
+    a leader line tying the label back to its true column. Isolated interior
+    x's are left untouched.
 
-    When *left* and *right* are given, a cluster that hangs past either end is
-    translated as a whole. A cluster wider than that span is packed across it.
-    Per-label clamping is not used: it stacks a cluster that sits on the end
-    of the profile back onto one x.
+    When *left* and *right* are given, every position (including isolated end
+    stations) is kept within ``[left, right]`` and any cluster that hangs past
+    either end is translated as a whole. A cluster wider than that span is
+    packed across it.
     """
     n = len(xs)
-    placed = [float(x) for x in xs]
-    moved = [False] * n
     if n == 0:
-        return placed, moved
+        return [], []
+    if left is not None and right is not None:
+        if left > right:
+            mid = (left + right) / 2.0
+            left = right = mid
+        seeded = [min(max(float(x), left), right) for x in xs]
+    else:
+        seeded = [float(x) for x in xs]
+    placed = list(seeded)
+    moved = [False] * n
     i = 0
     while i < n:
         j = i
-        while j + 1 < n and xs[j + 1] - xs[j] < min_gap:
+        while j + 1 < n and seeded[j + 1] - seeded[j] < min_gap:
             j += 1
         if j > i:
             count = j - i + 1
-            center = sum(xs[i : j + 1]) / count
+            center = sum(seeded[i : j + 1]) / count
             first = center - (count - 1) * min_gap / 2.0
             for k in range(count):
                 placed[i + k] = first + k * min_gap
             if left is not None and right is not None:
                 _fit_cluster(placed, i, j, left, right)
-            for k in range(i, j + 1):
-                if abs(placed[k] - float(xs[k])) > 1e-6:
-                    moved[k] = True
         i = j + 1
+    for k in range(n):
+        if abs(placed[k] - float(xs[k])) > 1e-6:
+            moved[k] = True
     return placed, moved
 
 

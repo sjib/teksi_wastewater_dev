@@ -23,6 +23,7 @@
 # ---------------------------------------------------------------------
 
 from datetime import date
+from pathlib import Path
 
 from qgis.core import QgsFeatureRequest, QgsGeometry, QgsLineString
 from qgis.PyQt.QtCore import QRectF, QTimer, pyqtSignal
@@ -31,7 +32,7 @@ from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox, QVBoxLayout, QWidget
 
 from ...utils.twwlayermanager import TwwLayerManager
 from .canvas import TwwElevationProfileCanvas, chart_is_dark
-from .dxf_export import PAPER_SIZES, export_profile_dxf
+from .dxf_export import PAPER_SIZES, export_profile_dxf, resolve_export_path
 from .dxf_export_dialog import ProfileDxfExportDialog
 from .hover_manager import ProfileHoverManager
 from .layer_setup import ProfileLayerSetup
@@ -266,23 +267,27 @@ class TwwElevationProfileWidget(QWidget):
             )
             return
 
-        default_name = f"tww_profile_{date.today().isoformat()}.dxf"
-        path, selected_filter = QFileDialog.getSaveFileName(
+        default_name = f"tww_profile_{date.today().isoformat()}"
+        raw_path, selected_filter = QFileDialog.getSaveFileName(
             self,
             self.tr("Export profile to DXF / PDF"),
             default_name,
             self.tr("DXF drawing (*.dxf);;PDF document (*.pdf)"),
         )
-        if not path:
+        if not raw_path:
             return
-        # Derive extension from the chosen filter when the user did not type one.
-        if "." not in path.split("/")[-1].split("\\")[-1]:
-            path += ".pdf" if "*.pdf" in selected_filter else ".dxf"
-
-        is_pdf = path.lower().endswith(".pdf")
+        path, is_pdf = resolve_export_path(raw_path, selected_filter)
         fmt_label = "PDF" if is_pdf else "DXF"
-        if not is_pdf and not path.lower().endswith(".dxf"):
-            path += ".dxf"
+        if path != raw_path and Path(path).exists():
+            answer = QMessageBox.question(
+                self,
+                self.tr("Export {fmt}").format(fmt=fmt_label),
+                self.tr("{path} already exists.\nDo you want to replace it?").format(path=path),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
 
         dialog = ProfileDxfExportDialog(
             data,
@@ -324,18 +329,20 @@ class TwwElevationProfileWidget(QWidget):
                 "Vertical exaggeration reduced to {ve}x to fit the sheet."
             ).format(ve=f"{result['vertical_exaggeration']:.1f}".rstrip("0").rstrip("."))
         page_w, page_h = PAPER_SIZES.get(result["paper"], (0.0, 0.0))
-        drawing_w, drawing_h = result["drawing_size"]
-        if drawing_w > page_w + 1e-6 or drawing_h > page_h + 1e-6:
+        out_w, out_h = (
+            result.get("page_size", result["drawing_size"]) if is_pdf else result["drawing_size"]
+        )
+        if out_w > page_w + 1e-6 or out_h > page_h + 1e-6:
             if is_pdf:
                 details += "\n" + self.tr(
                     "The drawing is larger than {paper} landscape and is written as "
                     "a single long-strip page of {w:.0f} x {h:.0f} mm."
-                ).format(paper=result["paper"], w=drawing_w, h=drawing_h)
+                ).format(paper=result["paper"], w=out_w, h=out_h)
             else:
                 details += "\n" + self.tr(
                     "The drawing is larger than {paper} landscape and is written as "
                     "a long strip of {w:.0f} x {h:.0f} mm (1 unit = 1 mm)."
-                ).format(paper=result["paper"], w=drawing_w, h=drawing_h)
+                ).format(paper=result["paper"], w=out_w, h=out_h)
         QMessageBox.information(
             self,
             self.tr("Export {fmt}").format(fmt=fmt_label),

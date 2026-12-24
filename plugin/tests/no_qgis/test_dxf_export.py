@@ -461,6 +461,311 @@ def test_active_vport_covers_full_drawing_extents():
     assert view_h >= ext_y
 
 
+def _manhole_row_boxes(entities, plot_left):
+    rows = {round(dxf._manhole_row_y(i), 3): [] for i in range(dxf._MANHOLE_ROWS)}
+    for entity in entities:
+        if entity["type"] != "TEXT":
+            continue
+        y = round(float(_first(entity, "21")), 3)
+        if y not in rows:
+            continue
+        value = _first(entity, "1")
+        x = float(_first(entity, "11"))
+        # Skip the fixed left row-header column (Manhole ID, Cover [m], ...).
+        if x < plot_left - 1e-6 and value in dxf._MANHOLE_FIELDS:
+            continue
+        h = float(_first(entity, "40"))
+        rotation = float(_first(entity, "50") or 0)
+        align = _first(entity, "72")
+        if rotation:
+            lo, hi = x - h / 2.0, x + h / 2.0
+        else:
+            w = dxf._text_width(value, h)
+            lo = {"0": x, "1": x - w / 2.0, "2": x - w}[align]
+            hi = lo + w
+        rows[y].append((lo, hi, value))
+    return rows
+
+
+def test_manhole_labels_stay_strictly_inside_table_borders():
+    # Case 1: wide gap (horizontal start/end labels must not straddle borders).
+    wide = _profile()
+    wide["manholes"] = [wide["manholes"][0], wide["manholes"][-1]]
+
+    # Case 2: unclustered narrow gap at start/end (3.5 mm apart at 1:1000 ->
+    # rotated fallback on end stations must not sit on plot_left / table_right).
+    unclustered = _profile()
+    unclustered["manholes"] = [
+        {
+            "distance": 0.0,
+            "identifier": "MH-START",
+            "cover_level": 2707.5,
+            "bottom_level": 2702.8,
+            "invert_level": 2702.8,
+        },
+        {
+            "distance": 3.5,
+            "identifier": "MH-SECOND",
+            "cover_level": 2707.4,
+            "bottom_level": 2702.6,
+            "invert_level": 2702.6,
+        },
+        {
+            "distance": 26.5,
+            "identifier": "MH-PENULT",
+            "cover_level": 2706.5,
+            "bottom_level": 2701.8,
+            "invert_level": 2701.8,
+        },
+        {
+            "distance": 30.0,
+            "identifier": "MH-END",
+            "cover_level": 2706.2,
+            "bottom_level": 2701.5,
+            "invert_level": 2701.5,
+        },
+    ]
+
+    # Case 3: dense 8-manhole cluster packed inside a narrow 10 mm table.
+    packed = {
+        "path_length": 10.0,
+        "bands": [
+            {
+                "invert": [(0.0, 400.0), (10.0, 399.8)],
+                "clear_height_mm": 300,
+                "material_abbr": "PVC",
+            }
+        ],
+        "manholes": [
+            {
+                "distance": i * (10.0 / 7.0),
+                "identifier": f"M{i}",
+                "cover_level": 401.0,
+                "bottom_level": 399.8,
+                "invert_level": 399.8,
+            }
+            for i in range(8)
+        ],
+    }
+
+    for case in (wide, unclustered, packed):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "borders.dxf"
+            dxf.export_profile_dxf(case, path, paper="A3", scale=1000, vertical_exaggeration=10)
+            text = path.read_text(encoding="cp1252")
+        plan = dxf.plan_profile_drawing(case, "A3", 1000, 10)
+        plot_left = plan["plot_rect"][0]
+        table_right = plot_left + case["path_length"] * 1000.0 / 1000.0
+        rows = _manhole_row_boxes(_entities(text), plot_left)
+        for boxes in rows.values():
+            assert boxes
+            boxes.sort()
+            for lo, hi, val in boxes:
+                assert lo >= plot_left + 1e-6, (val, lo, plot_left)
+                assert hi <= table_right - 1e-6, (val, hi, table_right)
+            for (_lo1, hi1, v1), (lo2, _hi2, v2) in zip(boxes, boxes[1:]):
+                assert hi1 <= lo2 + 1e-6, (v1, v2, hi1, lo2)
+
+
+def test_resolve_export_path_honours_filter_and_dotted_filenames():
+    assert dxf.resolve_export_path("tww_profile_2026-12-24.dxf", "PDF document (*.pdf)") == (
+        "tww_profile_2026-12-24.pdf",
+        True,
+    )
+    assert dxf.resolve_export_path("section_1.2", "PDF document (*.pdf)") == (
+        "section_1.2.pdf",
+        True,
+    )
+    assert dxf.resolve_export_path("section_1.2", "DXF drawing (*.dxf)") == (
+        "section_1.2.dxf",
+        False,
+    )
+    assert dxf.resolve_export_path("manual.pdf", "DXF drawing (*.dxf)") == (
+        "manual.pdf",
+        True,
+    )
+    assert dxf.resolve_export_path("plain_name", "DXF drawing (*.dxf)") == (
+        "plain_name.dxf",
+        False,
+    )
+
+
+def test_flat_profile_always_writes_at_least_datum_elevation():
+    # base_level = 415.7, top_level = 419.3; at 1:2000 VE 2x step is 5.0 m
+    # (420.0 > 419.3), so no multiple of 5 m falls inside the vertical range.
+    data = {
+        "path_length": 100.0,
+        "bands": [
+            {
+                "invert": [(0.0, 416.5), (100.0, 416.2)],
+                "clear_height_mm": 300,
+            }
+        ],
+        "manholes": [
+            {"distance": 0.0, "identifier": "S0", "cover_level": 418.8, "bottom_level": 416.5},
+            {"distance": 100.0, "identifier": "S1", "cover_level": 418.5, "bottom_level": 416.2},
+        ],
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "flat.dxf"
+        dxf.export_profile_dxf(data, path, paper="A3", scale=2000, vertical_exaggeration=2)
+        text = path.read_text(encoding="cp1252")
+    plan = dxf.plan_profile_drawing(data, "A3", 2000, 2)
+    plot_left, plot_bottom, _, _ = plan["plot_rect"]
+    elev_labels = [
+        _first(e, "1")
+        for e in _entities(text)
+        if e["type"] == "TEXT"
+        and float(_first(e, "11")) < plot_left
+        and float(_first(e, "21")) >= plot_bottom - 1e-6
+    ]
+    assert "415.70" in elev_labels
+
+
+def test_plan_drawing_size_matches_rendered_drawing_size():
+    for case, paper, scale, ve in (
+        (_profile(), "A3", 1000, 10),
+        (_profile(), "A3", 20000, 2),
+        (_cluster_profile(), "A3", None, 10),
+    ):
+        plan = dxf.plan_profile_drawing(case, paper, scale, ve)
+        writer = dxf.DxfWriter()
+        rendered = dxf.render_profile_drawing(
+            case, writer, paper=paper, scale=scale, vertical_exaggeration=ve
+        )
+        assert plan["drawing_size"] == rendered["drawing_size"]
+
+
+def test_dxf_layer_zero_and_no_duplicate_collinear_lines():
+    # min_level = 400.5 -> base_level = 400.0 (exact grid multiple), and
+    # bottom_level == invert_level on manholes.
+    data = {
+        "path_length": 40.0,
+        "bands": [
+            {
+                "invert": [(0.0, 401.0), (40.0, 400.5)],
+                "clear_height_mm": 500,
+                "material_abbr": "NB",
+            }
+        ],
+        "manholes": [
+            {
+                "distance": 0.0,
+                "identifier": "S0",
+                "cover_level": 403.0,
+                "bottom_level": 401.0,
+                "invert_level": 401.0,
+            },
+            {
+                "distance": 40.0,
+                "identifier": "S1",
+                "cover_level": 402.5,
+                "bottom_level": 400.5,
+                "invert_level": 400.5,
+            },
+        ],
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "clean.dxf"
+        dxf.export_profile_dxf(data, path, paper="A3", scale=500, vertical_exaggeration=10)
+        text = path.read_text(encoding="cp1252")
+
+    colors = _layer_colors(text)
+    assert "0" in colors
+
+    seen_lines = set()
+    for entity in _entities(text):
+        if entity["type"] != "LINE":
+            continue
+        layer = _first(entity, "8")
+        p1 = (round(float(_first(entity, "10")), 4), round(float(_first(entity, "20")), 4))
+        p2 = (round(float(_first(entity, "11")), 4), round(float(_first(entity, "21")), 4))
+        key = (layer, tuple(sorted((p1, p2))))
+        assert key not in seen_lines, f"Duplicate LINE entity: {key}"
+        seen_lines.add(key)
+
+
+def test_non_manhole_reach_joint_divider_and_twin_reach_dedup():
+    data = {
+        "path_length": 30.0,
+        "bands": [
+            # Reversed vertex order on reach 1, joining reach 2 at 15 m (no manhole)
+            {
+                "invert": [(15.0, 399.7), (0.0, 400.0)],
+                "clear_height_mm": 300,
+                "material_abbr": "PVC",
+            },
+            # Twin parallel reach on 0..15 m that must not overprint reach 1's cells
+            {
+                "invert": [(0.0, 400.1), (15.0, 399.8)],
+                "clear_height_mm": 400,
+                "material_abbr": "PE",
+            },
+            {
+                "invert": [(15.0, 399.7), (30.0, 399.4)],
+                "clear_height_mm": 400,
+                "material_abbr": "NB",
+            },
+        ],
+        "manholes": [
+            # Coincident duplicate where only the second has identifier, plus str distance
+            {"distance": "0.0", "identifier": None, "cover_level": 401.5},
+            {"distance": 0.0, "identifier": "S0", "bottom_level": 400.0},
+            {"distance": 30.0, "identifier": "S2", "cover_level": 401.0, "bottom_level": 399.4},
+        ],
+        "change_points": [{"distance": 15.0, "level": 399.7}],
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "joints.dxf"
+        dxf.export_profile_dxf(data, path, paper="A3", scale=500, vertical_exaggeration=10)
+        text = path.read_text(encoding="cp1252")
+
+    plan = dxf.plan_profile_drawing(data, "A3", 500, 10)
+    plot_left = plan["plot_rect"][0]
+    joint_x = plot_left + 15.0 * 1000.0 / 500.0
+    entities = _entities(text)
+
+    # Non-manhole reach joint at 15 m gets a vertical divider across the reach band.
+    has_joint_divider = any(
+        e["type"] == "LINE"
+        and _first(e, "8") == "TWW_TABLE"
+        and abs(float(_first(e, "10")) - joint_x) < 1e-4
+        and abs(float(_first(e, "11")) - joint_x) < 1e-4
+        and sorted((round(float(_first(e, "20")), 2), round(float(_first(e, "21")), 2)))
+        == [round(dxf._BAND_SEP, 2), round(dxf._TABLE_TOP, 2)]
+        for e in entities
+    )
+    assert has_joint_divider
+
+    # Coincident manhole metadata merged ("S0" kept) and twin reach not overprinted ("PE" skipped).
+    texts = [_first(e, "1") for e in entities if e["type"] == "TEXT"]
+    assert "S0" in texts
+    assert "PVC" in texts
+    assert "NB" in texts
+    assert "PE" not in texts
+
+
+def test_large_scale_fractional_chainage_ticks_are_distinct():
+    data = {
+        "path_length": 3.0,
+        "bands": [{"invert": [(0.0, 400.0), (3.0, 399.9)], "clear_height_mm": 200}],
+        "manholes": [],
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "short_large_scale.dxf"
+        dxf.export_profile_dxf(data, path, paper="A3", scale=50, vertical_exaggeration=5)
+        text = path.read_text(encoding="cp1252")
+    plan = dxf.plan_profile_drawing(data, "A3", 50, 5)
+    chainage_y = round(plan["plot_rect"][1] - dxf._CHAINAGE_TEXT_DY, 3)
+    labels = [
+        _first(e, "1")
+        for e in _entities(text)
+        if e["type"] == "TEXT" and round(float(_first(e, "21")), 3) == chainage_y
+    ]
+    assert len(labels) == len(set(labels))
+    assert "0.5" in labels
+
+
 if __name__ == "__main__":
     import traceback
 

@@ -65,6 +65,7 @@ class ProfileDxfExportDialog(QDialog):
     ):
         super().__init__(parent)
         self._data = data
+        self._export_format = str(export_format or "DXF").upper()
         self.setWindowTitle(
             self.tr("Export profile to {fmt}").format(fmt=export_format)
         )
@@ -213,6 +214,11 @@ class ProfileDxfExportDialog(QDialog):
         plot_left, _plot_bottom, plot_right, _plot_top = plan["plot_rect"]
         plot_w = plot_right - plot_left
         drawing_w, drawing_h = plan["drawing_size"]
+        if self._export_format == "PDF":
+            page_w, page_h = plan["page_size"]
+            out_w, out_h = max(page_w, drawing_w), max(page_h, drawing_h)
+        else:
+            out_w, out_h = drawing_w, drawing_h
 
         if not plan["fits_horizontal"]:
             if manual_scale is None:
@@ -221,7 +227,7 @@ class ProfileDxfExportDialog(QDialog):
                     self.tr(
                         "The profile is longer than one {paper} sheet at this scale "
                         "and is exported as a long strip of about {w:.0f} x {h:.0f} mm."
-                    ).format(paper=paper, w=drawing_w, h=drawing_h)
+                    ).format(paper=paper, w=out_w, h=out_h)
                 )
             else:
                 needed = plan["path_length"] * 1000.0 / scale if scale else 0.0
@@ -236,8 +242,8 @@ class ProfileDxfExportDialog(QDialog):
                     avail=plot_w,
                     paper=paper,
                     fitting=fit_scale(plan["path_length"], paper),
-                    w=drawing_w,
-                    h=drawing_h,
+                    w=out_w,
+                    h=out_h,
                 )
                 parts.append(f'<span style="color:{_WARNING_COLOR};">{warning}</span>')
         if not plan["fits_vertical"]:
