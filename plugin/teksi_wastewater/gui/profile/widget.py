@@ -23,16 +23,20 @@
 # ---------------------------------------------------------------------
 
 from datetime import date
+from pathlib import Path
 
 from qgis.core import QgsFeatureRequest, QgsGeometry, QgsLineString
 from qgis.PyQt.QtCore import QRectF, QTimer, pyqtSignal
-from qgis.PyQt.QtGui import QFont, QPageLayout, QPageSize, QPainter
+from qgis.PyQt.QtGui import QColor, QFont, QPageLayout, QPageSize, QPainter
 from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox, QVBoxLayout, QWidget
 
 from ...utils.twwlayermanager import TwwLayerManager
-from .canvas import TwwElevationProfileCanvas
+from .canvas import TwwElevationProfileCanvas, chart_is_dark
+from .dxf_export import PAPER_SIZES, export_profile_dxf, resolve_export_path
+from .dxf_export_dialog import ProfileDxfExportDialog
 from .hover_manager import ProfileHoverManager
 from .layer_setup import ProfileLayerSetup
+from .pdf_export import export_profile_pdf
 
 
 class TwwElevationProfileWidget(QWidget):
@@ -85,6 +89,11 @@ class TwwElevationProfileWidget(QWidget):
         self._data_sources_setup = False
         self._profile_curve_geom = None
         self._manhole_dash_tolerance = 10.0
+        # Latest overlay data, mirroring what the canvas draws. Kept so the
+        # DXF export can reuse the exact same numbers (no second DB scan).
+        self._manhole_dashes = []
+        self._reach_bands = []
+        self._change_points = []
 
         # The exaggeration slider emits on every step of a drag and a dock
         # resize emits continuously, while each re-scale refreshes the canvas
@@ -241,6 +250,139 @@ class TwwElevationProfileWidget(QWidget):
                 self.tr("Could not write the image to:") + f"\n{path}",
             )
 
+    def exportProfileDxf(self):
+        """
+        Export the current profile as an engineering DXF or vector PDF drawing.
+
+        Unlike print/image export this writes real vector entities (LINE,
+        POLYLINE, TEXT) laid out in paper millimetres at a fixed horizontal
+        scale and vertical exaggeration — no canvas grab.
+        """
+        data = self._dxfExportData()
+        if data is None or not data["bands"]:
+            QMessageBox.information(
+                self,
+                self.tr("Export DXF / PDF"),
+                self.tr("No profile with reach data is currently displayed."),
+            )
+            return
+
+        default_name = f"tww_profile_{date.today().isoformat()}"
+        raw_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            self.tr("Export profile to DXF / PDF"),
+            default_name,
+            self.tr("DXF drawing (*.dxf);;PDF document (*.pdf)"),
+        )
+        if not raw_path:
+            return
+        path, is_pdf = resolve_export_path(raw_path, selected_filter)
+        fmt_label = "PDF" if is_pdf else "DXF"
+        if path != raw_path and Path(path).exists():
+            answer = QMessageBox.question(
+                self,
+                self.tr("Export {fmt}").format(fmt=fmt_label),
+                self.tr("{path} already exists.\nDo you want to replace it?").format(path=path),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        dialog = ProfileDxfExportDialog(
+            data,
+            self.verticalExaggeration,
+            self,
+            export_format=fmt_label,
+        )
+        if not dialog.exec():
+            return
+
+        exporter = export_profile_pdf if is_pdf else export_profile_dxf
+        try:
+            result = exporter(
+                data,
+                path,
+                paper=dialog.paper(),
+                scale=dialog.scale(),
+                vertical_exaggeration=dialog.vertical_exaggeration(),
+            )
+        except Exception as error:
+            QMessageBox.warning(
+                self,
+                self.tr("Export {fmt}").format(fmt=fmt_label),
+                self.tr("Could not write the {fmt} file:").format(fmt=fmt_label) + f"\n{error}",
+            )
+            return
+
+        vertical = result["vertical_scale"]
+        vertical_text = (
+            str(int(round(vertical)))
+            if abs(vertical - round(vertical)) < 0.05
+            else f"{vertical:.1f}"
+        )
+        details = self.tr("Scale: 1:{scale}   Vertical: 1:{vertical}").format(
+            scale=result["scale"], vertical=vertical_text
+        )
+        if result["clamped"]:
+            details += "\n" + self.tr(
+                "Vertical exaggeration reduced to {ve}x to fit the sheet."
+            ).format(ve=f"{result['vertical_exaggeration']:.1f}".rstrip("0").rstrip("."))
+        page_w, page_h = PAPER_SIZES.get(result["paper"], (0.0, 0.0))
+        out_w, out_h = (
+            result.get("page_size", result["drawing_size"]) if is_pdf else result["drawing_size"]
+        )
+        if out_w > page_w + 1e-6 or out_h > page_h + 1e-6:
+            if is_pdf:
+                details += "\n" + self.tr(
+                    "The drawing is larger than {paper} landscape and is written as "
+                    "a single long-strip page of {w:.0f} x {h:.0f} mm."
+                ).format(paper=result["paper"], w=out_w, h=out_h)
+            else:
+                details += "\n" + self.tr(
+                    "The drawing is larger than {paper} landscape and is written as "
+                    "a long strip of {w:.0f} x {h:.0f} mm (1 unit = 1 mm)."
+                ).format(paper=result["paper"], w=out_w, h=out_h)
+        QMessageBox.information(
+            self,
+            self.tr("Export {fmt}").format(fmt=fmt_label),
+            self.tr("{fmt} written to:").format(fmt=fmt_label) + f"\n{path}\n\n" + details,
+        )
+
+    def _dxfExportData(self):
+        """
+        Build the plain-dict contract consumed by dxf_export.py.
+
+        Reuses the overlay data already computed for the canvas, so the DXF
+        and the screen show the same numbers (and no second DB scan runs).
+        """
+        if self._profile_curve_geom is None:
+            return None
+        manholes = []
+        for dash in self._manhole_dashes:
+            distance = dash.get("distance")
+            if distance is None:
+                continue
+            # A missing identifier stays empty. The canvas omits that caption;
+            # the DXF cell shows "n/a". obj_id is a UUID and does not fit the row.
+            identifier = dash.get("identifier")
+            manholes.append(
+                {
+                    "distance": float(distance),
+                    "identifier": str(identifier) if identifier else None,
+                    "cover_level": dash.get("cover_level"),
+                    "bottom_level": dash.get("bottom_level"),
+                    "invert_level": dash.get("invert_level"),
+                    "width_mm": dash.get("dim1_mm"),
+                }
+            )
+        return {
+            "path_length": float(self._profile_curve_geom.length()),
+            "bands": list(self._reach_bands),
+            "manholes": manholes,
+            "change_points": list(self._change_points),
+        }
+
     def _grabProfilePixmap(self, dialog_title):
         """
         Guard + hover cleanup + canvas grab shared by print and image export.
@@ -257,7 +399,21 @@ class TwwElevationProfileWidget(QWidget):
         # Drop hover artefacts (map highlight, QGIS's own hover cross hairs)
         # so they don't end up in the grabbed image.
         self._hover_manager.clearState()
-        pixmap = self.canvas.grab()
+        # Paper stays light. On a dark chart, setBackgroundColor(white) also
+        # flips QGIS's own axis text to black; the overlay follows that chart
+        # color. QColor() restores "follow the system theme".
+        paper = False
+        try:
+            if chart_is_dark(self.canvas) and hasattr(self.canvas, "setBackgroundColor"):
+                paper = True
+                self.canvas.setBackgroundColor(QColor("#ffffff"))
+            pixmap = self.canvas.grab()
+        finally:
+            if paper:
+                self.canvas.setBackgroundColor(QColor())
+                viewport = self.canvas.viewport() if hasattr(self.canvas, "viewport") else None
+                if viewport is not None:
+                    viewport.update()
         return None if pixmap.isNull() else pixmap
 
     def _paintProfilePage(self, printer, pixmap):
@@ -324,6 +480,9 @@ class TwwElevationProfileWidget(QWidget):
         self.canvas.setManholeDashes([])
         self.canvas.setReachBands([])
         self.canvas.setChangePoints([])
+        self._manhole_dashes = []
+        self._reach_bands = []
+        self._change_points = []
         self._profile_curve_geom = None
 
         # Note: canvas.clear() crashes QGIS; use empty curve + refresh instead
@@ -387,25 +546,22 @@ class TwwElevationProfileWidget(QWidget):
         self.canvas.refresh()
 
         self._profile_curve_geom = geometry
-        self.canvas.setManholeDashes(
-            self._layer_setup.buildManholeDashes(
-                self._profile_curve_geom,
-                self._manhole_dash_tolerance,
-                self.canvas.manholeDefaultPxWidth(),
-            )
+        self._manhole_dashes = self._layer_setup.buildManholeDashes(
+            self._profile_curve_geom,
+            self._manhole_dash_tolerance,
+            self.canvas.manholeDefaultPxWidth(),
         )
-        self.canvas.setReachBands(
-            self._layer_setup.buildReachBands(
-                self._profile_curve_geom,
-                self._manhole_dash_tolerance,
-            )
+        self._reach_bands = self._layer_setup.buildReachBands(
+            self._profile_curve_geom,
+            self._manhole_dash_tolerance,
         )
-        self.canvas.setChangePoints(
-            self._layer_setup.buildChangePointMarkers(
-                self._profile_curve_geom,
-                self._manhole_dash_tolerance,
-            )
+        self._change_points = self._layer_setup.buildChangePointMarkers(
+            self._profile_curve_geom,
+            self._manhole_dash_tolerance,
         )
+        self.canvas.setManholeDashes(self._manhole_dashes)
+        self.canvas.setReachBands(self._reach_bands)
+        self.canvas.setChangePoints(self._change_points)
 
         # Apply the padded zoom once the async profile generation is done; the
         # 0ms fallback (no job signal on this QGIS) keeps the old behaviour.

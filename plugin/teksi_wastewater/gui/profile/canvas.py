@@ -33,6 +33,7 @@ from qgis.PyQt.QtGui import (
     QFont,
     QFontMetrics,
     QPainter,
+    QPalette,
     QPen,
     QPolygonF,
 )
@@ -65,6 +66,48 @@ MIN_CHAMBER_PX = 8.0
 # used both when drawing the label and in dashExtentsPx, so the initial zoom
 # leaves space for the topmost manhole's caption instead of clamping it.
 STRUCTURE_LABEL_HEADROOM_PX = 12.0
+
+# Chart fill lives on the canvas palette's Window role. QgsElevationProfileCanvas
+# puts the system Base color there (and an explicit setBackgroundColor writes
+# the requested color to Window). Below this lightness the chart is a dark
+# theme and the overlay switches to the light-on-dark palette.
+_CHART_DARK_LIGHTNESS = 128
+
+# Light chart: the original engineering-drawing colors (white chamber, dark type).
+_LIGHT_OVERLAY = {
+    "manhole": QColor("#6E4C1E"),
+    "structure": QColor("#0E6655"),
+    "special": QColor("#E67E22"),
+    "cover": QColor("#2C3E50"),
+    "chamber": QColor("#FFFFFF"),
+    "reach": QColor("#1A5276"),
+    "change_point": QColor("#000000"),
+    "axis": QColor("#666666"),
+}
+
+# Dark chart: same hues, lifted so they read on a dark plot. The chamber is a
+# dark fill instead of a white block.
+_DARK_OVERLAY = {
+    "manhole": QColor("#D4A574"),
+    "structure": QColor("#76D7C4"),
+    "special": QColor("#F5B041"),
+    "cover": QColor("#E6E6E6"),
+    "chamber": QColor("#3A332C"),
+    "reach": QColor("#7FB3D5"),
+    "change_point": QColor("#E6E6E6"),
+    "axis": QColor("#C8C8C8"),
+}
+
+
+def chart_is_dark(canvas):
+    """True when the profile chart background is dark (QGIS night theme)."""
+    chart = canvas.palette().color(QPalette.ColorRole.Window)
+    return chart.lightness() < _CHART_DARK_LIGHTNESS
+
+
+def overlay_colors(canvas):
+    """Overlay palette for the current chart background."""
+    return _DARK_OVERLAY if chart_is_dark(canvas) else _LIGHT_OVERLAY
 
 
 class ManholeDashPlotItem(QgsPlotCanvasItem):
@@ -329,6 +372,7 @@ class ManholeDashPlotItem(QgsPlotCanvasItem):
             return
 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self._colors = overlay_colors(self._canvas)
         plot_area = self._canvas.plotArea() if hasattr(self._canvas, "plotArea") else None
 
         # Pipe bands first, so manhole shafts/cover lines draw on top of them.
@@ -357,11 +401,12 @@ class ManholeDashPlotItem(QgsPlotCanvasItem):
         # scrolled off the vertical view as you zoom in (see _projectPoint).
         mapper = self._plotToCanvasMapper()
 
-        manhole_color = getattr(self._canvas, "_manhole_shaft_color", QColor("#6E4C1E"))
-        structure_color = getattr(self._canvas, "_structure_shaft_color", QColor("#0E6655"))
-        special_color = getattr(self._canvas, "_special_structure_shaft_color", QColor("#E67E22"))
-        cover_color = getattr(self._canvas, "_manhole_cover_color", QColor("#2C3E50"))
-        chamber_color = getattr(self._canvas, "_manhole_chamber_color", QColor("#FFFFFF"))
+        colors = self._colors
+        manhole_color = colors["manhole"]
+        structure_color = colors["structure"]
+        special_color = colors["special"]
+        cover_color = colors["cover"]
+        chamber_color = colors["chamber"]
         default_px_width = getattr(
             self._canvas, "_manhole_default_px_width", MANHOLE_DEFAULT_PX_WIDTH
         )
@@ -637,7 +682,7 @@ class ManholeDashPlotItem(QgsPlotCanvasItem):
         if plot_area is None or plot_area.isEmpty():
             return
         painter.setFont(self._missingDataFont())
-        painter.setPen(QPen(QColor("#666666")))
+        painter.setPen(QPen(self._colors["axis"]))
         painter.drawText(
             QPointF(plot_area.left() + 6.0, plot_area.top() + 12.0),
             self.AXIS_ELEV_CAPTION,
@@ -687,7 +732,7 @@ class ManholeDashPlotItem(QgsPlotCanvasItem):
         """
         if not candidates:
             return
-        color = getattr(self._canvas, "_manhole_cover_color", QColor("#2C3E50"))
+        color = self._colors["cover"]
         painter.setFont(self._missingDataFont())
         painter.setPen(QPen(color))
         metrics = QFontMetrics(painter.font())
@@ -729,7 +774,7 @@ class ManholeDashPlotItem(QgsPlotCanvasItem):
         if not self._bands:
             return
 
-        invert_color = getattr(self._canvas, "_reach_invert_color", QColor("#1A5276"))
+        invert_color = self._colors["reach"]
         fill_color = QColor(invert_color)
         fill_color.setAlpha(45)
         # Invert and soffit drawn with the same width so the band reads as a clean
@@ -907,7 +952,7 @@ class ManholeDashPlotItem(QgsPlotCanvasItem):
 
     def _drawChangePointX(self, painter, center):
         """Black narrow X matching the vw_change_points map symbol (two ±25° lines)."""
-        color = getattr(self._canvas, "_change_point_color", QColor("#000000"))
+        color = self._colors["change_point"]
         pen = QPen(color, 2.0)
         pen.setCapStyle(Qt.PenCapStyle.FlatCap)
         painter.setPen(pen)
@@ -1030,13 +1075,6 @@ class TwwElevationProfileCanvas(QgsElevationProfileCanvas):
         super().__init__(parent)
         self._hover_callback = None
         self._leave_callback = None
-        self._manhole_shaft_color = QColor("#6E4C1E")  # Brown walls for actual manholes
-        self._structure_shaft_color = QColor("#0E6655")  # Teal walls for other structures
-        self._special_structure_shaft_color = QColor("#E67E22")  # Orange for special structures
-        self._manhole_cover_color = QColor("#2C3E50")  # Dark gray for the cover cap
-        self._manhole_chamber_color = QColor("#FFFFFF")  # Opaque chamber interior
-        self._reach_invert_color = QColor("#1A5276")  # Pipe band (matches reach line style)
-        self._change_point_color = QColor("#000000")  # Map-style X for change points
         self._manhole_default_px_width = MANHOLE_DEFAULT_PX_WIDTH
         self.setMouseTracking(True)
         if hasattr(self, "viewport"):
